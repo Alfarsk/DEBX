@@ -1,0 +1,31 @@
+#!/bin/bash
+set -e
+sudo -v
+
+sudo apt update && sudo apt install -y \
+firefox-esr firefox-esr-l10n-es-es \
+chromium \
+libreoffice libreoffice-l10n-es libreoffice-help-es \
+fonts-liberation fonts-crosextra-carlito fonts-crosextra-caladea \
+vlc mpv i965-va-driver vainfo mediainfo \
+amule pcmanfm gvfs udisks2 \
+pipewire-audio pipewire-pulse pavucontrol xfce4-pulseaudio-plugin \
+easyeffects lsp-plugins-lv2 \
+network-manager-gnome \
+ntfs-3g exfatprogs \
+file-roller p7zip-full unar \
+ristretto atril mousepad baobab \
+cups system-config-printer \
+numlockx timeshift htop \
+zram-tools unattended-upgrades ufw openssh-server flatpak
+
+sudo ufw allow ssh
+sudo ufw allow 4662/tcp
+sudo ufw allow 4665/udp
+sudo ufw allow 4672/udp
+sudo ufw --force enable
+
+flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+flatpak install --user -y flathub com.spotify.Client
+
+echo "NO SE HA JODIDO NADA"
