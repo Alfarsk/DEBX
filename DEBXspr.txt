@@ -1,0 +1,114 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+export DEBIAN_FRONTEND=noninteractive
+
+if [[ $EUID -eq 0 ]]; then
+  echo "Ejecútalo como usuario normal (o subnormal, tu dirás)"
+  exit 1
+fi
+
+sudo -v
+
+# Mantener vivo el ticket de sudo mientras descarga/instala
+(while true; do sudo -n true; sleep 50; done 2>/dev/null) &
+SUDO_KEEPALIVE_PID=$!
+trap 'kill "$SUDO_KEEPALIVE_PID" 2>/dev/null || true' EXIT
+
+# Ajustes opcionales por variable de entorno:
+#   ENABLE_AMULE=1 ./setup.sh
+#   ENABLE_FAIL2BAN=1 ./setup.sh
+ENABLE_AMULE="${ENABLE_AMULE:-0}"
+ENABLE_FAIL2BAN="${ENABLE_FAIL2BAN:-0}"
+
+echo "==> Consiguiendo Apps molonas"
+sudo apt-get update
+sudo apt-get install -y --no-install-recommends \
+  ca-certificates curl wget gnupg apt-transport-https \
+  pciutils usbutils rsync unzip jq ripgrep fd-find \
+  firefox-esr firefox-esr-l10n-es-es \
+  chromium \
+  libreoffice libreoffice-l10n-es libreoffice-help-es \
+  fonts-liberation fonts-crosextra-carlito fonts-crosextra-caladea \
+  vlc mpv vainfo mediainfo \
+  pcmanfm gvfs udisks2 \
+  pipewire-audio pipewire-pulse wireplumber pavucontrol xfce4-pulseaudio-plugin \
+  easyeffects lsp-plugins-lv2 \
+  network-manager-gnome \
+  ntfs-3g exfatprogs \
+  file-roller p7zip-full unar \
+  ristretto atril mousepad baobab \
+  cups system-config-printer \
+  numlockx timeshift htop btop lm-sensors \
+  zram-tools unattended-upgrades ufw openssh-server flatpak
+
+echo "==> La mesa redonda o noseque"
+sudo apt-get install -y --no-install-recommends \
+  i965-va-driver intel-media-va-driver \
+  mesa-vulkan-drivers mesa-va-drivers || true
+
+if ! sudo apt-get install -y firmware-amd-graphics; then
+  echo "AVISO: no se pudo instalar firmware-amd-graphics (revisa non-free-firmware en /etc/apt/sources.list).MIERDA"
+fi
+
+echo "==> Instalando microcódigo según CPU bla bla bla, a nadie le importa"
+CPU_VENDOR="$(grep -m1 -i 'vendor_id' /proc/cpuinfo || true)"
+if grep -qi 'GenuineIntel' <<< "$CPU_VENDOR"; then
+  sudo apt-get install -y intel-microcode || echo "AVISO: no se pudo instalar intel-microcode (requiere non-free-firmware). MIERDA"
+elif grep -qi 'AuthenticAMD' <<< "$CPU_VENDOR"; then
+  sudo apt-get install -y amd64-microcode || echo "AVISO: no se pudo instalar amd64-microcode (requiere non-free-firmware).MIERDA"
+fi
+
+echo "==> Ajustando zram para equipos con una puta mierda de RAM (4 GB/KB)..."
+if [[ -f /etc/default/zramswap ]]; then
+  sudo sed -i 's/^#\?ALGO=.*/ALGO=zstd/' /etc/default/zramswap
+  sudo sed -i 's/^#\?PERCENT=.*/PERCENT=50/' /etc/default/zramswap
+  sudo systemctl enable --now zramswap.service 2>/dev/null || true
+fi
+echo 'vm.swappiness=100' | sudo tee /etc/sysctl.d/99-zram.conf >/dev/null
+sudo sysctl -p /etc/sysctl.d/99-zram.conf >/dev/null 2>&1 || true
+
+if [[ "$ENABLE_AMULE" == "1" ]]; then
+  echo "==> Instalando eMule... (musica de piratas)"
+  sudo apt-get install -y amule
+fi
+
+if [[ "$ENABLE_FAIL2BAN" == "1" ]]; then
+  echo "==> Instalando fail2ban... (creo)"
+  sudo apt-get install -y fail2ban
+  sudo systemctl enable --now fail2ban 2>/dev/null || true
+fi
+
+echo "==> Haciendo cosas de hackers"
+if [[ -d /etc/ssh/sshd_config.d ]]; then
+  printf 'PermitRootLogin no\n' | sudo tee /etc/ssh/sshd_config.d/99-hardening.conf >/dev/null
+  sudo systemctl reload ssh 2>/dev/null || true
+fi
+
+echo "==> Que coño es la UFW?"
+sudo ufw default deny incoming
+sudo ufw default allow outgoing
+sudo ufw allow OpenSSH
+
+if [[ "$ENABLE_AMULE" == "1" ]]; then
+  sudo ufw allow 4662/tcp comment "aMule TCP"
+  sudo ufw allow 4665/udp comment "aMule UDP"
+  sudo ufw allow 4672/udp comment "aMule Kad"
+fi
+
+sudo ufw --force enable
+
+echo "==> Arreglando esta mierda de Flatpak (usuario)..."
+flatpak --user remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+flatpak --user install -y flathub com.spotify.Client || echo "AVISO: fallo instalando Spotify en Flatpak."
+flatpak --user update -y || true
+
+echo "==> Limpiando mierdas sobrantes..."
+sudo apt-get autoremove -y
+sudo apt-get autoclean -y
+
+echo "==> A ver si funciona o no:"
+sudo ufw status | head -n 15 || true
+echo "SSH habilitado: $(systemctl is-enabled ssh 2>/dev/null || echo 'no encontrado')"
+echo "zram activo: $(zramctl 2>/dev/null | tail -n +2 || echo 'revisa tras reiniciar')"
+echo "Revisa posibles AVISO , no ha ido tan mal chaval. O si."
