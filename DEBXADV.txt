@@ -1,0 +1,212 @@
+#!/usr/bin/env bash
+# (Los cambios respecto a la versión anterior están marcados con "FIX". Haz grep FIX si te da la vena.)
+
+# FIX: si lo lanzas con "sh DEBXspr.sh" (en Debian sh = dash) revienta en el "set" de abajo con un
+# "Illegal option -o pipefail" muy poco amistoso. Esto avisa antes (sintaxis compatible con dash).
+if [ -z "${BASH_VERSION:-}" ]; then
+  echo "Esto se lanza con bash, no con sh:  bash $0" >&2
+  exit 1
+fi
+
+set -euo pipefail
+
+# FIX: aquí había un "export DEBIAN_FRONTEND=noninteractive" que no servía de NADA: sudo limpia el
+# entorno (env_reset) y apt nunca llegaba a ver esa variable. Ahora se la pasamos con "env", que sí
+# llega. De regalo: espera si otro proceso tiene el lock de dpkg (típico tras el primer arranque) y
+# conserva tus ficheros de config si un paquete se actualiza, en vez de quedarse esperando un
+# "¿y/n?" que nadie va a contestar.
+apt_get() {
+  sudo env DEBIAN_FRONTEND=noninteractive apt-get \
+    -o DPkg::Lock::Timeout=300 \
+    -o Dpkg::Options::=--force-confdef \
+    -o Dpkg::Options::=--force-confold \
+    "$@"
+}
+
+if [[ $EUID -eq 0 ]]; then
+  echo "Ejecútalo como usuario normal (o subnormal, tu dirás)"
+  exit 1
+fi
+
+# FIX: "tiene apt-get" no significa "es Debian": Ubuntu y Mint también lo tienen y luego explotan con
+# firefox-esr, firmware-amd-graphics y compañía. Ahora se mira /etc/os-release.
+OS_ID="$(grep -m1 '^ID=' /etc/os-release 2>/dev/null | cut -d= -f2 | tr -d '"' || true)"
+if [[ "$OS_ID" != "debian" ]] || ! command -v apt-get >/dev/null 2>&1; then
+  echo "Esto no es Debian, máquina. Te has equivocado de distro."
+  exit 1
+fi
+
+# FIX: en Debian, si pones contraseña de root al instalar, sudo NO viene instalado y tu usuario no está
+# en el grupo sudo. Antes: "sudo: command not found" a pelo. Ahora te dice qué hacer.
+if ! command -v sudo >/dev/null 2>&1; then
+  echo "No tienes sudo. Como root: apt install sudo && usermod -aG sudo $(id -un)   (y reinicia sesión)"
+  exit 1
+fi
+if ! sudo -v; then
+  echo "sudo no te deja pasar. ¿Estás en el grupo sudo? Como root: usermod -aG sudo $(id -un)   (y reinicia sesión)"
+  exit 1
+fi
+
+# Mantener vivo el ticket de sudo mientras descarga/instala (y que no se quede huérfano)
+PARENT_PID=$$
+# FIX: el "sleep 50" que sobrevivía al script seguía agarrando el pipe, así que "./script | tee log"
+# no terminaba hasta 50 s después. Con >/dev/null 2>&1 el huérfano ya no retiene nada.
+(
+  while kill -0 "$PARENT_PID" 2>/dev/null; do
+    sudo -n true 2>/dev/null || true
+    sleep 50
+  done
+) >/dev/null 2>&1 &
+SUDO_KEEPALIVE_PID=$!
+trap 'kill "$SUDO_KEEPALIVE_PID" 2>/dev/null || true' EXIT
+
+# Ajustes opcionales por variable de entorno:
+#   ENABLE_AMULE=1 ./DEBXspr.sh
+#   ENABLE_FAIL2BAN=1 ./DEBXspr.sh
+#   ENABLE_SPOTIFY=1 ./DEBXspr.sh
+ENABLE_AMULE="${ENABLE_AMULE:-0}"
+ENABLE_FAIL2BAN="${ENABLE_FAIL2BAN:-0}"
+ENABLE_SPOTIFY="${ENABLE_SPOTIFY:-0}"
+WARNINGS=0
+
+warn() {
+  echo "AVISO: $*"
+  WARNINGS=$((WARNINGS + 1))
+}
+
+echo "==> Consiguiendo Apps molonas"
+apt_get update
+apt_get install -y --no-install-recommends \
+  ca-certificates curl wget gnupg \
+  pciutils usbutils rsync unzip jq ripgrep fd-find \
+  firefox-esr firefox-esr-l10n-es-es \
+  chromium \
+  libreoffice libreoffice-l10n-es libreoffice-help-es \
+  fonts-liberation fonts-crosextra-carlito fonts-crosextra-caladea \
+  vlc mpv vainfo mediainfo \
+  pcmanfm gvfs udisks2 \
+  pipewire-audio pipewire-pulse wireplumber pavucontrol xfce4-pulseaudio-plugin \
+  easyeffects lsp-plugins-lv2 \
+  network-manager-gnome \
+  ntfs-3g exfatprogs \
+  file-roller p7zip-full unar \
+  ristretto atril mousepad baobab \
+  cups system-config-printer \
+  numlockx timeshift htop btop lm-sensors \
+  zram-tools unattended-upgrades ufw openssh-server flatpak
+
+echo "==> Lo que --no-install-recommends se dejó por el camino"
+# FIX: el metapaquete libreoffice solo RECOMIENDA la integración GTK (sin ella usa el modo genérico,
+# que queda feo) y flatpak solo RECOMIENDA los portales (selector de archivos, abrir enlaces...).
+# Con --no-install-recommends no llegaba ninguno de los dos. Va aparte y como no fatal.
+apt_get install -y --no-install-recommends libreoffice-gtk3 xdg-desktop-portal-gtk \
+  || warn "no se pudieron instalar libreoffice-gtk3 / xdg-desktop-portal-gtk (no es grave, solo queda más feo)."
+
+echo "==> La mesa redonda o noseque"
+# FIX: antes se instalaban los drivers de Intel Y el firmware de AMD en TODOS los equipos, y mezclados
+# en un único apt: si fallaba UNO, caía el lote entero (mesa incluida). Ahora se mira qué GPU hay con
+# lspci y cada cosa va por separado. Si lspci no ve nada (VM rara...), se instala todo como antes.
+GPU_INFO="$(lspci -nn 2>/dev/null | grep -Ei 'vga|3d controller|display controller' || true)"
+
+GFX_PKGS=(mesa-vulkan-drivers mesa-va-drivers)
+if [[ -z "$GPU_INFO" ]] || grep -q '\[8086:' <<< "$GPU_INFO"; then
+  GFX_PKGS+=(i965-va-driver intel-media-va-driver)
+fi
+apt_get install -y --no-install-recommends "${GFX_PKGS[@]}" || warn "algo de mesa/VA ha cojeado, revisa luego."
+
+if [[ -z "$GPU_INFO" ]] || grep -q '\[1002:' <<< "$GPU_INFO"; then
+  if ! apt_get install -y --no-install-recommends firmware-amd-graphics; then
+    warn "no se pudo instalar firmware-amd-graphics (revisa non-free-firmware en /etc/apt/sources.list o en /etc/apt/sources.list.d/). MIERDA"
+  fi
+fi
+
+echo "==> Instalando microcódigo según CPU bla bla bla, a nadie le importa"
+CPU_VENDOR="$(grep -m1 -i 'vendor_id' /proc/cpuinfo || true)"
+if grep -qi 'GenuineIntel' <<< "$CPU_VENDOR"; then
+  apt_get install -y --no-install-recommends intel-microcode || warn "no se pudo instalar intel-microcode (requiere non-free-firmware). MIERDA"
+elif grep -qi 'AuthenticAMD' <<< "$CPU_VENDOR"; then
+  apt_get install -y --no-install-recommends amd64-microcode || warn "no se pudo instalar amd64-microcode (requiere non-free-firmware). MIERDA"
+fi
+
+echo "==> Ajustando zram para equipos con una puta mierda de RAM (4 GB/KB)..."
+if [[ -f /etc/default/zramswap ]]; then
+  sudo cp -n /etc/default/zramswap /etc/default/zramswap.bak 2>/dev/null || true
+  sudo sed -i 's/^#\?ALGO=.*/ALGO=zstd/' /etc/default/zramswap
+  sudo sed -i 's/^#\?PERCENT=.*/PERCENT=50/' /etc/default/zramswap
+  # FIX: si el fichero no traía la línea (ni comentada), el sed no hacía NADA y ni te enterabas.
+  grep -q '^ALGO=zstd$' /etc/default/zramswap || echo 'ALGO=zstd' | sudo tee -a /etc/default/zramswap >/dev/null
+  grep -q '^PERCENT=50$' /etc/default/zramswap || echo 'PERCENT=50' | sudo tee -a /etc/default/zramswap >/dev/null
+  # FIX: "enable --now" NO reinicia un servicio que ya está en marcha (y zram-tools suele arrancarlo
+  # al instalarse, con la config vieja), así que seguías con lz4 hasta el siguiente reinicio.
+  sudo systemctl enable zramswap.service >/dev/null 2>&1 || true
+  sudo systemctl restart zramswap.service || warn "zramswap.service no arrancó todavía."
+else
+  warn "no existe /etc/default/zramswap: zram se queda sin configurar (¿zram-tools ha cambiado la config de sitio?)."
+fi
+printf 'vm.swappiness=100\n' | sudo tee /etc/sysctl.d/99-zram.conf >/dev/null
+sudo sysctl --system >/dev/null 2>&1 || true
+
+if [[ "$ENABLE_AMULE" == "1" ]]; then
+  echo "==> Instalando eMule... (musica de piratas)"
+  apt_get install -y amule || warn "eMule no eMula."
+fi
+
+if [[ "$ENABLE_FAIL2BAN" == "1" ]]; then
+  echo "==> Instalando fail2ban... (creo)"
+  apt_get install -y fail2ban || warn "fail2ban no entró."
+  sudo systemctl enable --now fail2ban 2>/dev/null || true
+fi
+
+echo "==> Haciendo cosas de hackers"
+if [[ -d /etc/ssh/sshd_config.d ]]; then
+  # FIX: sshd se queda con el PRIMER valor que lee de cada opción, y el sshd_config de Debian carga
+  # sshd_config.d/*.conf por orden alfabético desde arriba: un "99-" llega tarde al funeral si otro
+  # fichero ya dijo "PermitRootLogin yes". Con "00-" gana siempre. (Y borro el 99 de la versión vieja.)
+  sudo rm -f /etc/ssh/sshd_config.d/99-hardening.conf
+  printf 'PermitRootLogin no\n' | sudo tee /etc/ssh/sshd_config.d/00-hardening.conf >/dev/null
+  if sudo sshd -t 2>/dev/null; then
+    sudo systemctl reload ssh 2>/dev/null || sudo systemctl reload sshd 2>/dev/null || true
+  else
+    warn "sshd -t ha llorado; borrando 00-hardening.conf para no quedarte fuera."
+    sudo rm -f /etc/ssh/sshd_config.d/00-hardening.conf
+  fi
+fi
+
+echo "==> Que coño es la UFW? Ah, si"
+sudo ufw default deny incoming
+sudo ufw default allow outgoing
+sudo ufw allow OpenSSH
+
+if [[ "$ENABLE_AMULE" == "1" ]]; then
+  sudo ufw allow 4662/tcp comment "aMule TCP"
+  sudo ufw allow 4665/udp comment "aMule UDP"
+  sudo ufw allow 4672/udp comment "aMule Kad"
+fi
+
+sudo ufw --force enable
+
+echo "==> Arreglando esta mierda de Flatpak (usuario)..."
+flatpak --user remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo || warn "no se pudo añadir Flathub."
+if [[ "$ENABLE_SPOTIFY" == "1" ]]; then
+  flatpak --user install -y flathub com.spotify.Client || warn "fallo instalando Spotify en Flatpak."
+fi
+flatpak --user update -y || warn "flatpak update ha dado algún golpe."
+
+echo "==> Limpiando mierdas sobrantes..."
+apt_get autoremove -y
+apt_get autoclean -y
+
+echo "==> A ver si funciona o no:"
+sudo ufw status | head -n 15 || true
+# FIX: el "ssh || sshd" imprimía dos veces "disabled" si el servicio estaba deshabilitado, y el
+# "zram activo:" salía vacío si zramctl no listaba nada. Ahora lo dicen claro.
+SSH_STATE="$(systemctl is-enabled ssh 2>/dev/null || true)"
+echo "SSH habilitado: ${SSH_STATE:-no encontrado}"
+ZRAM_INFO="$(zramctl --noheadings 2>/dev/null || true)"
+echo "zram activo: ${ZRAM_INFO:-NO (revisa tras reiniciar)}"
+echo "Avisos acumulados: ${WARNINGS}"
+if [[ "$WARNINGS" -eq 0 ]]; then
+  echo "Si esto ha funcionado a la primera soy superman"
+else
+  echo "Revisa los AVISO de arriba; no ha ido del todo mal. O sí."
+fi
